@@ -1,0 +1,42 @@
+import { z } from "zod";
+
+/**
+ * Configuration comes only from environment variables set in the Netlify UI.
+ * Nothing secret is ever committed to the repository.
+ */
+const schema = z.object({
+  /** Same Supabase Postgres database that auto-dm uses (pooler connection string). */
+  DATABASE_URL: z.string().url(),
+  /** Must equal auto-dm's APP_SECRET: it decrypts the Instagram token and Meta app secret stored by auto-dm. */
+  APP_SECRET: z.string().min(32),
+  /** Public URL of this site, e.g. https://avasolis-ig-manager.netlify.app */
+  PUBLIC_URL: z.string().url(),
+  /** The only Instagram account allowed to sign in and to be managed. */
+  OWNER_IG_USERNAME: z.string().default("ava.tzvetkova"),
+  IG_API_VERSION: z.string().default("v25.0"),
+});
+
+export type Env = z.infer<typeof schema>;
+let cached: Env | undefined;
+
+export function env(): Env {
+  if (cached) return cached;
+  const raw = process.env;
+  const parsed = schema.safeParse({
+    ...raw,
+    DATABASE_URL: raw.DATABASE_URL ?? raw.POSTGRES_URL,
+    // Netlify sets URL to the site's main address automatically.
+    PUBLIC_URL: raw.PUBLIC_URL ?? raw.URL,
+  });
+  if (!parsed.success) {
+    // Names only, never values.
+    const names = [...new Set(parsed.error.issues.map((i) => i.path.join(".")))].join(", ");
+    throw new Error(`Missing or invalid environment variables: ${names}`);
+  }
+  cached = parsed.data;
+  return cached;
+}
+
+export function resetEnvForTests() {
+  cached = undefined;
+}

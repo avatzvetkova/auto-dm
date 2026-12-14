@@ -1,0 +1,21 @@
+{
+  "name": "avasolis-social-manager",
+  "version": "1.0.0",
+  "description": "avasolis-social-manager, built into the auto-dm site so both share one configuration.",
+  "scripts": {
+    "build": "node netlify-build.mjs"
+  },
+  "license": "UNLICENSED",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  },
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  }
+}

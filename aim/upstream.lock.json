@@ -1,0 +1,7 @@
+{
+  "note": "Exact instagram-mcp version tested with this system. Update only after the checks in docs/UPDATES.md.",
+  "instagram-mcp": {
+    "repo": "https://github.com/avatzvetkova/instagram-mcp",
+    "commit": "88f009320603f2f4e1e5af02bf51cebbd9d4c07f"
+  }
+}

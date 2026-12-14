@@ -1,0 +1,61 @@
+# Netlify configuration for Ava Tzvetkova's auto-dm site.
+# auto-dm builds first (unchanged); then avasolis-social-manager (folder aim/) is built into the same site,
+# so both share one set of environment variables. No secrets in this file.
+
+[build]
+  command = "pnpm run build && node aim/netlify-build.mjs"
+  publish = ".next"
+  functions = "netlify/functions"
+
+[functions."poll"]
+  schedule = "*/15 * * * *"
+[functions."daily"]
+  schedule = "17 3 * * *"
+[functions."weekly"]
+  schedule = "23 6 * * 1"
+
+[[redirects]]
+  from = "/mcp"
+  to = "/.netlify/functions/mcp"
+  status = 200
+  force = true
+[[redirects]]
+  from = "/.well-known/oauth-protected-resource/*"
+  to = "/.netlify/functions/protected-resource"
+  status = 200
+  force = true
+[[redirects]]
+  from = "/.well-known/oauth-protected-resource"
+  to = "/.netlify/functions/protected-resource"
+  status = 200
+  force = true
+[[redirects]]
+  from = "/.well-known/oauth-authorization-server"
+  to = "/.netlify/functions/auth-server"
+  status = 200
+  force = true
+[[redirects]]
+  from = "/oauth/register"
+  to = "/.netlify/functions/oauth-register"
+  status = 200
+  force = true
+[[redirects]]
+  from = "/oauth/authorize"
+  to = "/.netlify/functions/oauth-authorize"
+  status = 200
+  force = true
+[[redirects]]
+  from = "/oauth/instagram-callback"
+  to = "/.netlify/functions/oauth-callback"
+  status = 200
+  force = true
+[[redirects]]
+  from = "/oauth/token"
+  to = "/.netlify/functions/oauth-token"
+  status = 200
+  force = true
+[[redirects]]
+  from = "/aim-health"
+  to = "/.netlify/functions/health"
+  status = 200
+  force = true
