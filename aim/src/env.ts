@@ -19,6 +19,8 @@ const schema = z.object({
   /** Facebook Login for Business configuration "ava.tzvetkova only": Instagram account asset only,
    * system-user token, five instagram_* permissions. Public id, not a secret. */
   META_LOGIN_CONFIG_ID: z.string().regex(/^\d+$/).default("4476674442642690"),
+  /** Meta App Secret, set by Ava as a secret variable in Netlify. Server-side only, never logged. */
+  META_APP_SECRET: z.string().regex(/^[0-9a-f]{32}$/i).optional(),
 });
 
 export type Env = z.infer<typeof schema>;

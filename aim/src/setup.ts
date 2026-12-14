@@ -1,16 +1,13 @@
 import { randomBytes } from "node:crypto";
-import { audit, ensureSchema } from "./schema";
+import { ensureSchema } from "./schema";
 import { env } from "./env";
-import { getMetaApp, setMetaApp } from "./settings";
-import { appSecretIsValid } from "./meta";
+import { getMetaApp } from "./settings";
 import { ownerAccount } from "./instagram";
 
 /**
- * One page that finishes the Meta connection without any dashboard password:
- *  1. the App Secret is pasted once and accepted only after Meta confirms it belongs to our app;
- *  2. "Вход с Facebook" opens Meta's own login dialog, where @ava.tzvetkova is chosen.
- * Neither step can be abused by a stranger: a wrong secret is refused by Meta, and a login that
- * does not share @ava.tzvetkova is refused by the callback.
+ * Status page for the Meta connection. The App Secret lives only in Netlify (META_APP_SECRET,
+ * secret value); "Вход с Facebook" opens Meta's own login dialog, where @ava.tzvetkova is chosen.
+ * A login that does not share @ava.tzvetkova is refused by the callback.
  */
 
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -24,12 +21,7 @@ export async function setupPage(): Promise<Response> {
 
   const secretBlock = meta
     ? `<p class="ok">Връзката с приложението в Meta е настроена.</p>`
-    : `<section>
-         <h2>Ключ на приложението</h2>
-         <label for="secret">App Secret</label>
-         <input id="secret" type="password" autocomplete="off" spellcheck="false" placeholder="Поставяне с Command + V">
-         <p id="msg" role="status" aria-live="polite"></p>
-       </section>`;
+    : `<p class="err">Липсва META_APP_SECRET в Netlify (Environment variables, секретна стойност).</p>`;
   const connectBlock = !meta
     ? ""
     : owner
@@ -53,49 +45,14 @@ export async function setupPage(): Promise<Response> {
 <h1>Свързване на @${esc(env().OWNER_IG_USERNAME)}</h1>
 ${secretBlock}
 ${connectBlock}
-${
-  meta
-    ? ""
-    : `<script nonce="${nonce}">
-const i=document.getElementById('secret'),m=document.getElementById('msg');let busy=false;
-async function send(v){ if(busy)return; busy=true; m.className=''; m.textContent='Проверявам при Meta…';
-  try{ const r=await fetch('/aim/setup/secret',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({secret:v.trim()})});
-    const j=await r.json(); if(j.ok){ m.className='ok'; m.textContent='Ключът е потвърден от Meta и е записан.'; i.value=''; setTimeout(()=>location.reload(),900);}
-    else { m.className='err'; m.textContent=j.message||'Ключът не беше приет.'; i.value=''; }
-  }catch(e){ m.className='err'; m.textContent='Няма връзка. Опитайте отново.'; }
-  busy=false; }
-i.addEventListener('paste',e=>{ e.preventDefault(); const v=(e.clipboardData.getData('text')||''); i.value='•'.repeat(Math.min(v.trim().length,40)); send(v); });
-i.focus();
-</script>`
-}
+
 </body></html>`;
   return new Response(body, {
     headers: {
       "content-type": "text/html; charset=utf-8",
       "cache-control": "no-store",
-      "content-security-policy": `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'`,
+      "content-security-policy": `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'none'; connect-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'`,
     },
   });
 }
 
-const json = (b: unknown, status = 200) =>
-  new Response(JSON.stringify(b), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
-
-export async function saveSecret(req: Request, fetchImpl: typeof fetch = fetch): Promise<Response> {
-  await ensureSchema();
-  if (req.method !== "POST") return json({ ok: false }, 405);
-  const origin = req.headers.get("origin");
-  if (origin && origin !== new URL(env().PUBLIC_URL).origin) return json({ ok: false }, 403);
-  const body = (await req.json().catch(() => ({}))) as { secret?: unknown };
-  const secret = typeof body.secret === "string" ? body.secret.trim() : "";
-  if (!/^[0-9a-f]{32}$/i.test(secret)) {
-    return json({ ok: false, message: "Това не изглежда като App Secret (32 знака, цифри и букви от a до f). Нищо не е записано." });
-  }
-  if (!(await appSecretIsValid(secret, fetchImpl))) {
-    await audit("setup.secret_rejected", {});
-    return json({ ok: false, message: "Meta не потвърди този ключ за приложението. Нищо не е записано." });
-  }
-  await setMetaApp(env().META_APP_ID, secret);
-  await audit("setup.secret_saved", { appId: env().META_APP_ID });
-  return json({ ok: true });
-}

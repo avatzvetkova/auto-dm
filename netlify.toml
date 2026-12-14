@@ -55,11 +55,6 @@
   status = 200
   force = true
 [[redirects]]
-  from = "/aim/setup/secret"
-  to = "/.netlify/functions/setup-secret"
-  status = 200
-  force = true
-[[redirects]]
   from = "/aim/connect"
   to = "/.netlify/functions/connect"
   status = 200

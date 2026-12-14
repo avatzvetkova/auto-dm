@@ -1,6 +1,7 @@
 import { eq, sql } from "drizzle-orm";
 import { autodm, db, q } from "./db";
-import { decrypt, encrypt } from "./crypto";
+import { decrypt } from "./crypto";
+import { env } from "./env";
 
 /**
  * Operating mode of this system.
@@ -60,24 +61,11 @@ export async function setAutodmEnabled(enabled: boolean) {
 }
 
 export async function getMetaApp(): Promise<{ appId: string; appSecret: string } | undefined> {
+  // Preferred: the secret variable in Netlify. The database copy is only a fallback.
+  const fromEnv = env().META_APP_SECRET;
+  if (fromEnv) return { appId: env().META_APP_ID, appSecret: fromEnv };
   const appId = (await readAutodmSetting("meta.appId")) as string | undefined;
   const appSecret = (await readAutodmSetting("meta.appSecret")) as string | undefined;
   return appId && appSecret ? { appId, appSecret } : undefined;
 }
 
-/**
- * Stores the Meta app id and App Secret the way auto-dm does (secret encrypted with APP_SECRET).
- * Callers must have proven the secret with appSecretIsValid() first.
- */
-export async function setMetaApp(appId: string, appSecret: string) {
-  const rows = [
-    { key: "meta.appId", value: { v: appId } },
-    { key: "meta.appSecret", value: { enc: encrypt(JSON.stringify(appSecret)) } },
-  ];
-  for (const r of rows) {
-    await db()
-      .insert(autodm.settings)
-      .values(r)
-      .onConflictDoUpdate({ target: autodm.settings.key, set: { value: r.value, updatedAt: new Date() } });
-  }
-}

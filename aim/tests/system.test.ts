@@ -343,20 +343,15 @@ describe("Unified Login transport", () => {
 });
 
 describe("setup page", () => {
-  it("stores the App Secret only after Meta confirms it", async () => {
-    const { saveSecret } = await import("../src/setup");
+  it("prefers the secret variable from Netlify over the database copy", async () => {
     const { getMetaApp } = await import("../src/settings");
-    const req = (secret: string) =>
-      new Request("https://x/aim/setup/secret", { method: "POST", body: JSON.stringify({ secret }), headers: { "content-type": "application/json" } });
-    const metaSays = (ok: boolean) =>
-      (async () => new Response(JSON.stringify(ok ? { access_token: "app|token" } : { error: { code: 1 } }), { status: ok ? 200 : 400 })) as unknown as typeof fetch;
-    const before = await getMetaApp();
-    expect(((await (await saveSecret(req("not a secret"), metaSays(true))).json()) as { ok: boolean }).ok).toBe(false);
-    expect(((await (await saveSecret(req("a".repeat(32)), metaSays(false))).json()) as { ok: boolean }).ok).toBe(false);
-    expect(await getMetaApp()).toEqual(before);
-    expect(((await (await saveSecret(req("b".repeat(32)), metaSays(true))).json()) as { ok: boolean }).ok).toBe(true);
-    expect((await getMetaApp())?.appSecret).toBe("b".repeat(32));
-    expect((await getMetaApp())?.appId).toBe("2615438545598536");
+    const { resetEnvForTests } = await import("../src/env");
+    process.env.META_APP_SECRET = "c".repeat(32);
+    resetEnvForTests();
+    expect(await getMetaApp()).toEqual({ appId: "2615438545598536", appSecret: "c".repeat(32) });
+    delete process.env.META_APP_SECRET;
+    resetEnvForTests();
+    expect((await getMetaApp())?.appSecret).toBe("app-secret");
   });
 
   it("never refreshes a token that does not expire", async () => {
