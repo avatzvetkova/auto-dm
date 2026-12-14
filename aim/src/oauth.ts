@@ -5,11 +5,13 @@ import { ensureSchema, audit } from "./schema";
 import { env } from "./env";
 import { randomToken, sha256 } from "./crypto";
 import { getMetaApp } from "./settings";
+import { assignedInstagramAccounts, exchangeCode, loginDialogUrl } from "./meta";
+import { saveConnectedAccount } from "./instagram";
 
 /**
  * Minimal OAuth 2.1 authorization server for ChatGPT's connector (PKCE S256, dynamic client
- * registration, refresh-token rotation). The person is identified by signing in with Instagram:
- * only the owner account (@ava.tzvetkova) is accepted. No new password exists anywhere.
+ * registration, refresh-token rotation). The person is identified with Facebook Login for Business
+ * (Meta's Unified Login): only a login that shares @ava.tzvetkova is accepted. No new password exists.
  */
 
 const ACCESS_TTL_S = 3600;
@@ -20,7 +22,7 @@ const ALLOWED_REDIRECT_HOSTS = new Set(["chatgpt.com", "chat.openai.com"]);
 const json = (body: unknown, status = 200, extra: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store", ...extra } });
 
-const html = (title: string, body: string, status = 200) =>
+export const html = (title: string, body: string, status = 200) =>
   new Response(
     `<!doctype html><html lang="bg"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${title}</title>
      <body style="font-family:system-ui;max-width:34rem;margin:4rem auto;padding:0 1rem;line-height:1.5"><h1 style="font-size:1.3rem">${title}</h1>${body}</body></html>`,
@@ -64,6 +66,17 @@ export async function register(req: Request): Promise<Response> {
   return json({ client_id: clientId, redirect_uris: uris, token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"] }, 201);
 }
 
+type Pending =
+  | { purpose: "chatgpt"; clientId: string; redirectUri: string; challenge: string; clientState: string }
+  | { purpose: "connect" };
+
+async function startFacebookLogin(payload: Pending): Promise<Response> {
+  const state = randomToken(24);
+  await db().execute(sql`insert into aim_oauth_pending (state, payload, expires_at)
+    values (${state}, ${JSON.stringify(payload)}::jsonb, now() + interval '10 minutes')`);
+  return Response.redirect(loginDialogUrl(state), 302);
+}
+
 export async function authorize(url: URL): Promise<Response> {
   await ensureSchema();
   const p = url.searchParams;
@@ -74,56 +87,64 @@ export async function authorize(url: URL): Promise<Response> {
     return html("Грешна заявка", "<p>Липсват задължителни параметри (PKCE).</p>", 400);
   const [client] = await q<{ redirect_uris: string[] }>(sql`select redirect_uris from aim_oauth_clients where client_id = ${clientId}`);
   if (!client || !client.redirect_uris.includes(redirectUri)) return html("Непознато приложение", "<p>Тази връзка не е разрешена.</p>", 400);
-  const meta = await getMetaApp();
-  if (!meta) return html("Системата още не е настроена", "<p>Първо трябва да се свърже Meta приложението в auto-dm.</p>", 503);
-
-  const state = randomToken(24);
-  await db().execute(sql`insert into aim_oauth_pending (state, payload, expires_at)
-    values (${state}, ${JSON.stringify({ clientId, redirectUri, challenge, clientState: p.get("state") ?? "" })}::jsonb, now() + interval '10 minutes')`);
-  const ig = new URL("https://www.instagram.com/oauth/authorize");
-  ig.searchParams.set("client_id", meta.appId);
-  ig.searchParams.set("redirect_uri", `${env().PUBLIC_URL}/oauth/instagram-callback`);
-  ig.searchParams.set("response_type", "code");
-  ig.searchParams.set("scope", "instagram_business_basic");
-  ig.searchParams.set("state", state);
-  return Response.redirect(ig.toString(), 302);
+  if (!(await getMetaApp())) return html("Системата още не е настроена", `<p>Първо завършете настройката на <a href="${env().PUBLIC_URL}/aim/setup">страницата за свързване</a>.</p>`, 503);
+  return startFacebookLogin({ purpose: "chatgpt", clientId, redirectUri, challenge, clientState: p.get("state") ?? "" });
 }
 
-export async function instagramCallback(url: URL, fetchImpl: typeof fetch = fetch): Promise<Response> {
+/** Starts "Вход с Facebook" from the setup page: connects @ava.tzvetkova to the system. */
+export async function startConnect(): Promise<Response> {
+  await ensureSchema();
+  if (!(await getMetaApp())) return Response.redirect(`${env().PUBLIC_URL}/aim/setup`, 302);
+  return startFacebookLogin({ purpose: "connect" });
+}
+
+/**
+ * Return from the Facebook Login for Business dialog. Exchanges the code for the system-user
+ * token, accepts it only if @ava.tzvetkova is among the shared Instagram accounts, stores that
+ * account (and only that one), then finishes either the ChatGPT sign-in or the connect flow.
+ */
+export async function facebookCallback(url: URL, fetchImpl: typeof fetch = fetch): Promise<Response> {
   await ensureSchema();
   const state = url.searchParams.get("state") ?? "";
   const code = url.searchParams.get("code") ?? "";
-  const [pending] = await q<{ payload: { clientId: string; redirectUri: string; challenge: string; clientState: string } }>(
+  const [pending] = await q<{ payload: Pending }>(
     sql`delete from aim_oauth_pending where state = ${state} and expires_at > now() returning payload`,
   );
-  if (!pending || !code) return html("Входът не беше завършен", "<p>Опитайте отново от ChatGPT.</p>", 400);
+  if (!pending) return html("Входът не беше завършен", "<p>Връзката е изтекла. Опитайте отново.</p>", 400);
+  if (!code) return html("Входът беше прекъснат", "<p>Не беше дадено разрешение. Нищо не е променено.</p>", 400);
   const meta = await getMetaApp();
   if (!meta) return html("Системата още не е настроена", "", 503);
 
-  const form = new URLSearchParams({
-    client_id: meta.appId,
-    client_secret: meta.appSecret,
-    grant_type: "authorization_code",
-    redirect_uri: `${env().PUBLIC_URL}/oauth/instagram-callback`,
-    code,
-  });
-  const tokRes = await fetchImpl("https://api.instagram.com/oauth/access_token", { method: "POST", body: form });
-  const tok = (await tokRes.json().catch(() => ({}))) as { access_token?: string };
-  if (!tok.access_token) return html("Instagram отказа входа", "<p>Опитайте отново.</p>", 400);
-  const meRes = await fetchImpl(`https://graph.instagram.com/${env().IG_API_VERSION}/me?fields=username&access_token=${encodeURIComponent(tok.access_token)}`);
-  const me = (await meRes.json().catch(() => ({}))) as { username?: string };
-  if ((me.username ?? "").toLowerCase() !== env().OWNER_IG_USERNAME.toLowerCase()) {
-    await audit("oauth.denied", { username: me.username ?? null });
-    return html("Достъпът е отказан", `<p>Тази система е само за @${env().OWNER_IG_USERNAME}.</p>`, 403);
+  const token = await exchangeCode(code, meta.appSecret, fetchImpl);
+  if (!token) return html("Meta отказа входа", "<p>Опитайте отново.</p>", 400);
+  const accounts = await assignedInstagramAccounts(token, fetchImpl);
+  const owner = env().OWNER_IG_USERNAME.toLowerCase();
+  const mine = accounts.find((a) => a.username.toLowerCase() === owner);
+  if (!mine) {
+    await audit("oauth.denied", { accounts: accounts.map((a) => a.username) });
+    return html(
+      "Достъпът е отказан",
+      `<p>Тази система е само за @${env().OWNER_IG_USERNAME}. При входа трябва да бъде избран този профил.</p>`,
+      403,
+    );
   }
+  await saveConnectedAccount(mine, token);
+  await audit("instagram.connected", { username: mine.username, via: pending.payload.purpose });
 
+  if (pending.payload.purpose === "connect") {
+    return html(
+      "Профилът е свързан",
+      `<p>@${mine.username} е свързан в тестов режим. Нищо не се изпраща и не се публикува без одобрение.</p><p>Този прозорец може да бъде затворен.</p>`,
+    );
+  }
+  const p = pending.payload;
   const ourCode = randomToken(32);
   await db().execute(sql`insert into aim_oauth_codes (code_hash, client_id, redirect_uri, code_challenge, expires_at)
-    values (${sha256(ourCode)}, ${pending.payload.clientId}, ${pending.payload.redirectUri}, ${pending.payload.challenge}, now() + interval '5 minutes')`);
-  await audit("oauth.login", { client: pending.payload.clientId });
-  const back = new URL(pending.payload.redirectUri);
+    values (${sha256(ourCode)}, ${p.clientId}, ${p.redirectUri}, ${p.challenge}, now() + interval '5 minutes')`);
+  await audit("oauth.login", { client: p.clientId });
+  const back = new URL(p.redirectUri);
   back.searchParams.set("code", ourCode);
-  if (pending.payload.clientState) back.searchParams.set("state", pending.payload.clientState);
+  if (p.clientState) back.searchParams.set("state", p.clientState);
   return Response.redirect(back.toString(), 302);
 }
 

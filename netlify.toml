@@ -45,8 +45,23 @@
   status = 200
   force = true
 [[redirects]]
-  from = "/oauth/instagram-callback"
-  to = "/.netlify/functions/oauth-callback"
+  from = "/oauth/facebook-callback"
+  to = "/.netlify/functions/facebook-callback"
+  status = 200
+  force = true
+[[redirects]]
+  from = "/aim/setup"
+  to = "/.netlify/functions/setup"
+  status = 200
+  force = true
+[[redirects]]
+  from = "/aim/setup/secret"
+  to = "/.netlify/functions/setup-secret"
+  status = 200
+  force = true
+[[redirects]]
+  from = "/aim/connect"
+  to = "/.netlify/functions/connect"
   status = 200
   force = true
 [[redirects]]

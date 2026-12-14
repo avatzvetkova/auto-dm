@@ -44,7 +44,7 @@ beforeAll(async () => {
   const pg = new PGlite();
   await pg.exec("create role anon; create role authenticated; create role service_role;").catch(() => {});
   const d = drizzle(pg, { schema });
-  await migrate(d, { migrationsFolder: "upstream/auto-dm/drizzle/migrations" });
+  await migrate(d, { migrationsFolder: "../drizzle/migrations" });
   setDbForTests(d as never);
   await ensureSchema();
   await db().insert(schema.instagramAccounts).values({
@@ -252,14 +252,21 @@ describe("OAuth: only @ava.tzvetkova can connect ChatGPT", () => {
         `https://x/oauth/authorize?response_type=code&client_id=${clientId}&redirect_uri=${encodeURIComponent("https://chatgpt.com/connector_platform_oauth_redirect")}&code_challenge=${challenge}&code_challenge_method=S256&state=abc`,
       ),
     );
-    const ig = new URL(auth.headers.get("location")!);
-    expect(ig.hostname).toBe("www.instagram.com");
-    const fakeFetch = (async (u: string) =>
-      new Response(JSON.stringify(String(u).includes("access_token?") || String(u).includes("/oauth/access_token") ? { access_token: "IGT" } : { username }))) as typeof fetch;
-    return oauth.instagramCallback(new URL(`https://x/oauth/instagram-callback?code=igcode&state=${ig.searchParams.get("state")}`), fakeFetch);
+    const fb = new URL(auth.headers.get("location")!);
+    expect(fb.hostname).toBe("www.facebook.com");
+    expect(fb.searchParams.get("config_id")).toBe("4476674442642690");
+    expect(fb.searchParams.get("redirect_uri")).toMatch(/\/oauth\/facebook-callback$/);
+    const fakeFetch = (async (u: string) => {
+      const url = String(u);
+      if (url.includes("/oauth/access_token")) return new Response(JSON.stringify({ access_token: "BISU" }));
+      if (url.includes("/me/assigned_instagram_accounts"))
+        return new Response(JSON.stringify({ data: [{ id: "17840000000000001", username }] }));
+      return new Response(JSON.stringify({}), { status: 404 });
+    }) as typeof fetch;
+    return oauth.facebookCallback(new URL(`https://x/oauth/facebook-callback?code=fbcode&state=${fb.searchParams.get("state")}`), fakeFetch);
   }
 
-  it("denies any other Instagram account", async () => {
+  it("denies a login that does not share @ava.tzvetkova", async () => {
     const r = await loginAs("someone.else");
     expect(r.status).toBe(403);
   });
@@ -284,5 +291,76 @@ describe("OAuth: only @ava.tzvetkova can connect ChatGPT", () => {
     expect(ref.status).toBe(200);
     const reuse = await oauth.token(new Request("https://x/oauth/token", { method: "POST", body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: t.refresh_token, client_id: clientId }) }));
     expect(reuse.status).toBe(400);
+  });
+});
+
+describe("database safety", () => {
+  it("enables row level security on every aim_ table", async () => {
+    const r = await db().execute(
+      sql`select relname, relrowsecurity from pg_class where relname like 'aim\_%' and relkind = 'r'`,
+    );
+    const rows = ((r as { rows?: unknown[] }).rows ?? (r as unknown[])) as { relname: string; relrowsecurity: boolean }[];
+    expect(rows.length).toBe(14);
+    expect(rows.filter((x) => !x.relrowsecurity).map((x) => x.relname)).toEqual([]);
+  });
+});
+
+describe("safe defaults", () => {
+  it("keeps auto-dm sending switched off until it is turned on on purpose", async () => {
+    await db().execute(sql`delete from settings where key = 'processing.enabled'`);
+    await db().execute(sql`insert into settings (key, value) values ('processing.enabled', '{"v": true}'::jsonb)`);
+    // an explicit choice survives a later ensureSchema run
+    const { ensureSchemaForTests } = await import("../src/schema");
+    await ensureSchemaForTests();
+    expect(await getAutodmEnabled()).toBe(true);
+    await db().execute(sql`delete from settings where key = 'processing.enabled'`);
+    await ensureSchemaForTests();
+    expect(await getAutodmEnabled()).toBe(false);
+  });
+});
+
+describe("Unified Login transport", () => {
+  it("sends instagram-mcp calls to graph.facebook.com with the account id instead of /me", async () => {
+    const { FacebookGraphClient } = await import("../src/graphClient");
+    const { TokenStore } = await import("@ig/instagram/token");
+    const seen: string[] = [];
+    const tokens = { getToken: async () => "BISU" } as unknown as InstanceType<typeof TokenStore>;
+    const c = new FacebookGraphClient(tokens, "v25.0", "178400", (async (u: string, init?: RequestInit) => {
+      seen.push(String(u));
+      expect((init?.headers as Record<string, string>).Authorization).toBe("Bearer BISU");
+      return new Response(JSON.stringify({ id: "178400", data: [] }));
+    }) as typeof fetch);
+    await c.get("/me", { fields: "user_id,username,account_type,followers_count" });
+    await c.get("/me/conversations", { fields: "id" });
+    await c.get("/1789/comments", { fields: "id,text" });
+    const [me, conv, comments] = seen.map((u) => new URL(u));
+    expect(me!.origin + me!.pathname).toBe("https://graph.facebook.com/v25.0/178400");
+    expect(me!.searchParams.get("fields")).toBe("id,username,followers_count");
+    expect(conv!.pathname).toBe("/v25.0/178400/conversations");
+    expect(conv!.searchParams.get("platform")).toBe("instagram");
+    expect(comments!.pathname).toBe("/v25.0/1789/comments");
+  });
+});
+
+describe("setup page", () => {
+  it("stores the App Secret only after Meta confirms it", async () => {
+    const { saveSecret } = await import("../src/setup");
+    const { getMetaApp } = await import("../src/settings");
+    const req = (secret: string) =>
+      new Request("https://x/aim/setup/secret", { method: "POST", body: JSON.stringify({ secret }), headers: { "content-type": "application/json" } });
+    const metaSays = (ok: boolean) =>
+      (async () => new Response(JSON.stringify(ok ? { access_token: "app|token" } : { error: { code: 1 } }), { status: ok ? 200 : 400 })) as unknown as typeof fetch;
+    const before = await getMetaApp();
+    expect(((await (await saveSecret(req("not a secret"), metaSays(true))).json()) as { ok: boolean }).ok).toBe(false);
+    expect(((await (await saveSecret(req("a".repeat(32)), metaSays(false))).json()) as { ok: boolean }).ok).toBe(false);
+    expect(await getMetaApp()).toEqual(before);
+    expect(((await (await saveSecret(req("b".repeat(32)), metaSays(true))).json()) as { ok: boolean }).ok).toBe(true);
+    expect((await getMetaApp())?.appSecret).toBe("b".repeat(32));
+    expect((await getMetaApp())?.appId).toBe("2615438545598536");
+  });
+
+  it("never refreshes a token that does not expire", async () => {
+    const { runDaily } = await import("../src/jobs");
+    expect(await runDaily()).toEqual({ skipped: "token does not expire" });
   });
 });

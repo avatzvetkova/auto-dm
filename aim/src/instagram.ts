@@ -1,11 +1,11 @@
-import { desc, eq } from "drizzle-orm";
-import { InstagramClient } from "@ig/instagram/client";
+import { and, desc, eq, ne } from "drizzle-orm";
 import { TokenStore, type TokenInfo, type TokenState } from "@ig/instagram/token";
 import type { ToolContext } from "@ig/tools/context";
 import type { Config } from "@ig/config";
 import { autodm, db } from "./db";
 import { decrypt, encrypt } from "./crypto";
 import { env } from "./env";
+import { FacebookGraphClient } from "./graphClient";
 
 /**
  * instagram-mcp keeps its token in a file in the user's home folder. On a serverless host that file
@@ -24,6 +24,10 @@ export class DbTokenStore extends TokenStore {
   }
   override async getToken(): Promise<string> {
     return (await this.info()).state.access_token;
+  }
+  /** Unified Login tokens never expire, so there is nothing to refresh; the state is returned as is. */
+  override async refresh(): Promise<TokenState> {
+    return (await this.info()).state;
   }
   override async save(state: TokenState): Promise<void> {
     this.state = state;
@@ -73,7 +77,7 @@ export async function instagramContext(writesEnabled: boolean): Promise<ToolCont
     redirectUri: "",
     userId: owner.account.igUserId,
   };
-  const client = new InstagramClient(owner.tokens, config.apiVersion);
+  const client = new FacebookGraphClient(owner.tokens, config.apiVersion, owner.account.igUserId);
   return {
     config,
     client,
@@ -81,4 +85,32 @@ export async function instagramContext(writesEnabled: boolean): Promise<ToolCont
     getUserId: async () => owner.account.igUserId,
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   };
+}
+
+/**
+ * Saves the account chosen in the Facebook login dialog as auto-dm's active Instagram account,
+ * with its (encrypted) system-user token. Mirrors auto-dm's upsertAccount(): one active account.
+ */
+export async function saveConnectedAccount(acc: { id: string; username: string; name?: string; profile_picture_url?: string }, token: string) {
+  const values = {
+    igUserId: acc.id,
+    username: acc.username,
+    name: acc.name ?? null,
+    profilePictureUrl: acc.profile_picture_url ?? null,
+    accessTokenEnc: encrypt(token),
+    tokenExpiresAt: null,
+    tokenRefreshedAt: new Date(),
+    isActive: true,
+  };
+  const [row] = (await db()
+    .insert(autodm.instagramAccounts)
+    .values(values)
+    .onConflictDoUpdate({ target: autodm.instagramAccounts.igUserId, set: { ...values, updatedAt: new Date() } })
+    .returning()) as Array<typeof autodm.instagramAccounts.$inferSelect>;
+  if (!row) throw new Error("account not stored");
+  await db()
+    .update(autodm.instagramAccounts)
+    .set({ isActive: false })
+    .where(and(ne(autodm.instagramAccounts.id, row.id), eq(autodm.instagramAccounts.isActive, true)));
+  return row;
 }

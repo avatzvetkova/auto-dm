@@ -20,6 +20,10 @@ if (!existsSync(path.join(igDir, "package.json"))) {
   run("git", ["-C", igDir, "checkout", "-q", "FETCH_HEAD"]);
 }
 
+// Next.js skips aim/ in its own type check, so the new code gets a strict check of its own here.
+// A type error stops the deploy before anything goes live.
+run(path.join(root, "node_modules/.bin/tsc"), ["-p", "tsconfig.build.json"]);
+
 const entries = readdirSync(path.join(here, "src/entries"))
   .filter((f) => f.endsWith(".ts") && f !== "guard.ts")
   .map((f) => path.join(here, "src/entries", f));

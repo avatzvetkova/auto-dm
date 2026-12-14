@@ -151,6 +151,8 @@ export async function runDaily() {
   const owner = await ownerAccount();
   if (!owner) return { skipped: "Instagram not connected" };
   const { state } = await owner.tokens.info();
+  // Unified Login gives a system-user token without an expiry date: nothing to refresh.
+  if (!state.expires_at) return { skipped: "token does not expire" };
   const obtained = state.obtained_at ? Date.parse(state.obtained_at) : 0;
   const expires = state.expires_at ? Date.parse(state.expires_at) : 0;
   const ageDays = (Date.now() - obtained) / 86_400_000;

@@ -137,6 +137,23 @@ const STATEMENTS = [
      primary key (day, fn))`,
 ];
 
+/** Supabase exposes the public schema through its REST API, so every aim_ table gets RLS with no
+ * policies, as auto-dm does for its own tables. Only the server's direct connection can read them. */
+const RLS_TABLES = [
+  "aim_settings", "aim_leads", "aim_scheduled_posts", "aim_message_rules", "aim_outbox", "aim_audit",
+  "aim_post_profiles", "aim_reply_drafts", "aim_style_refs", "aim_oauth_clients", "aim_oauth_codes",
+  "aim_oauth_tokens", "aim_oauth_pending", "aim_usage",
+];
+for (const t of RLS_TABLES) STATEMENTS.push(`alter table ${t} enable row level security`);
+
+/** auto-dm sends replies by default ("processing.enabled" absent means on). Until Ava approves
+ * the rules, the switch is written as off once; an explicit later choice is never overwritten. */
+STATEMENTS.push(
+  `insert into settings (key, value, created_at, updated_at)
+   values ('processing.enabled', '{"v": false}'::jsonb, now(), now())
+   on conflict (key) do nothing`,
+);
+
 let ensured: Promise<void> | undefined;
 
 export function ensureSchema(): Promise<void> {
@@ -147,6 +164,12 @@ export function ensureSchema(): Promise<void> {
     throw e;
   });
   return ensured;
+}
+
+/** Runs every statement again regardless of the cached first run (tests only). */
+export async function ensureSchemaForTests(): Promise<void> {
+  ensured = undefined;
+  await ensureSchema();
 }
 
 export async function audit(action: string, detail?: unknown) {

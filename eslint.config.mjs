@@ -13,6 +13,9 @@ export default defineConfig([
     "build/**",
     "dist/**",
     "next-env.d.ts",
+    // avasolis-social-manager: checked by its own tsc + vitest (aim/), and generated bundles
+    "aim/**",
+    "netlify/functions/**",
     "drizzle/migrations/meta/**",
   ]),
 ]);
