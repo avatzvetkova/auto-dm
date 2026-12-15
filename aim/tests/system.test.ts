@@ -364,3 +364,49 @@ describe("setup page", () => {
     expect(await runDaily()).toEqual({ skipped: "token does not expire" });
   });
 });
+
+describe("comment rules by polling (no webhooks, no browser)", () => {
+  it("replies publicly once, only to testers in test mode, only when everything is switched on", async () => {
+    const { processCommentRules } = await import("../src/jobs");
+    const { setAutodmEnabled } = await import("../src/settings");
+    const [camp] = await db()
+      .insert(schema.campaigns)
+      .values({ name: "test", mediaIds: ["900"], isActive: true })
+      .returning();
+    const [rule] = await db()
+      .insert(schema.rules)
+      .values({ campaignId: camp.id, name: "t", keywords: ["тест2027"], matchMode: "word", publicReplies: ["Благодаря! 🙌"], dmMessage: "", isActive: true })
+      .returning();
+    const now = new Date().toISOString();
+    const comments = [
+      { id: "c1", text: "тест2027", timestamp: now, from: { id: "u1", username: "friend.one" } },
+      { id: "c2", text: "тест2027", timestamp: now, from: { id: "u2", username: "stranger" } },
+      { id: "c3", text: "тест2027", timestamp: now, from: { id: "17840000000000001", username: "ava.tzvetkova" } },
+    ];
+    const posted: Array<{ path: string; body: unknown }> = [];
+    const ctx = {
+      getUserId: async () => "17840000000000001",
+      client: {
+        get: async () => ({ data: comments }),
+        request: async (path: string, o: { body: unknown }) => {
+          posted.push({ path, body: o.body });
+          return { id: "r1" };
+        },
+      },
+    } as never;
+    await setAimSetting("testers", ["friend.one"]);
+    await setAimSetting("mode", "test");
+    await setAutodmEnabled(false);
+    expect(await processCommentRules(ctx, await getAimSettings(), "ava.tzvetkova")).toEqual({ skipped: "master switch off" });
+    await setAutodmEnabled(true);
+    const r = await processCommentRules(ctx, await getAimSettings(), "ava.tzvetkova");
+    expect(r).toMatchObject({ sent: 1 });
+    expect(posted).toEqual([{ path: "/c1/replies", body: { message: "Благодаря! 🙌" } }]);
+    await processCommentRules(ctx, await getAimSettings(), "ava.tzvetkova");
+    expect(posted.length).toBe(1); // never twice
+    const rows = await q(sql`select recipient, status from aim_outbox where kind = 'comment_reply'`);
+    expect(rows).toEqual([{ recipient: "friend.one", status: "sent" }]);
+    await db().update(schema.rules).set({ isActive: false }).where(sql`id = ${rule.id}`);
+    await setAutodmEnabled(false);
+  });
+});

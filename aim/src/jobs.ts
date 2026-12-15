@@ -1,10 +1,13 @@
 import { sql } from "drizzle-orm";
 import { createContainer, publishContainer, waitForContainer } from "@ig/instagram/publish";
 import type { ToolContext } from "@ig/tools/context";
-import { db, q } from "./db";
+import { autodm, db, q } from "./db";
 import { audit, countRun, ensureSchema } from "./schema";
 import { env } from "./env";
-import { getAimSettings, type AimSettings } from "./settings";
+import { getAimSettings, getAutodmEnabled, type AimSettings } from "./settings";
+import { campaignMediaIds, campaignsForMedia, pickMatch } from "@/server/engine/pick";
+import { pickRandom, renderTemplate } from "@/server/engine/template";
+import { templateKeyword } from "@/server/engine/match";
 import { instagramContext, ownerAccount } from "./instagram";
 import { scanComments, upsertLead } from "./leads";
 import { listMessageRules, pickMessageRule, renderReply } from "./tools/messages";
@@ -112,6 +115,94 @@ export async function processMessages(ctx: ToolContext, settings: AimSettings) {
   return { prepared, sent };
 }
 
+/* ------------------------ comment rules (no webhooks) ------------------------ */
+
+interface IgComment {
+  id: string;
+  text?: string;
+  timestamp: string;
+  username?: string;
+  from?: { id: string; username?: string };
+}
+
+/**
+ * Applies ACTIVE auto-dm comment rules by polling, so replies go out without Meta webhooks and
+ * without a browser. Public replies only (private messages stay off here). Guards, in order:
+ * auto-dm master switch on, campaign and rule active, comment younger than 7 days, not our own,
+ * test mode sends only to testers, once per comment (aim_outbox dedupe), once per user per rule,
+ * at most 3 sends per run. Every outcome, including Meta's exact error, is written to aim_outbox
+ * and aim_audit.
+ */
+export async function processCommentRules(ctx: ToolContext, settings: AimSettings, owner: string) {
+  if (!(await getAutodmEnabled())) return { skipped: "master switch off" };
+  const { campaigns, rules } = autodm;
+  const cs = (await db().select().from(campaigns)).filter((c: typeof campaigns.$inferSelect) => c.isActive);
+  if (!cs.length) return { active: 0 };
+  const rs = (await db().select().from(rules)).filter((r: typeof rules.$inferSelect) => r.isActive);
+  const all = cs.map((c: typeof campaigns.$inferSelect) => ({
+    campaign: c,
+    rules: rs.filter((r: typeof rules.$inferSelect) => r.campaignId === c.id),
+  }));
+  if (!all.some((c: { rules: unknown[] }) => c.rules.length)) return { active: 0 };
+  const mediaIds = new Set<string>();
+  for (const c of cs) for (const id of campaignMediaIds(c)) mediaIds.add(id);
+  if (cs.some((c: typeof campaigns.$inferSelect) => campaignMediaIds(c).length === 0)) {
+    const recent = await ctx.client.get<{ data: Array<{ id: string }> }>(`/${await ctx.getUserId()}/media`, { fields: "id", limit: 5 });
+    for (const m of recent.data ?? []) mediaIds.add(m.id);
+  }
+  const ownerLc = owner.toLowerCase();
+  let sent = 0;
+  const out: Array<Record<string, unknown>> = [];
+  for (const mediaId of [...mediaIds].slice(0, 10)) {
+    const page = await ctx.client.get<{ data: IgComment[] }>(`/${mediaId}/comments`, {
+      fields: "id,text,timestamp,username,from{id,username}",
+      limit: 50,
+    });
+    for (const c of page.data ?? []) {
+      if (sent >= 3) break;
+      const username = (c.from?.username ?? c.username ?? "").toLowerCase();
+      if (!username || username === ownerLc) continue;
+      if (Date.now() - Date.parse(c.timestamp) > 7 * 86_400_000) continue;
+      const hit = pickMatch(c.text ?? "", campaignsForMedia(all, mediaId));
+      if (!hit) continue;
+      if (settings.mode !== "live" && !settings.testers.includes(username)) continue;
+      if (hit.rule.oncePerUser) {
+        const prior = await q<{ id: string }>(sql`
+          select id from aim_outbox where kind = 'comment_reply' and rule_id = ${hit.rule.id}
+            and recipient = ${username} and status = 'sent' limit 1`);
+        if (prior.length) continue;
+      }
+      const text = renderTemplate(pickRandom(hit.rule.publicReplies.filter((r: string) => r.trim())) ?? "", {
+        username,
+        keyword: templateKeyword(hit.keyword),
+      }).trim();
+      const inserted = await q<{ id: string }>(sql`
+        insert into aim_outbox (kind, dedupe_key, recipient, body, rule_id)
+        values ('comment_reply', ${`comment:${c.id}`}, ${username}, ${text || "(празно)"}, ${hit.rule.id})
+        on conflict (dedupe_key) do nothing returning id`);
+      if (!inserted.length) continue; // already handled
+      const rowId = inserted[0].id;
+      if (!text) {
+        await db().execute(sql`update aim_outbox set status='skipped', error='no public reply text' where id=${rowId}`);
+        continue;
+      }
+      try {
+        const res = await ctx.client.request<{ id: string }>(`/${c.id}/replies`, { method: "POST", body: { message: text } });
+        await db().execute(sql`update aim_outbox set status='sent', sent_at=now() where id=${rowId}`);
+        await audit("comment.auto_reply", { commentId: c.id, mediaId, replyId: res.id, ruleId: hit.rule.id, recipient: username });
+        out.push({ commentId: c.id, replyId: res.id });
+        sent++;
+      } catch (e) {
+        const msg = e instanceof Error ? e.message.slice(0, 300) : String(e);
+        await db().execute(sql`update aim_outbox set status='failed', error=${msg} where id=${rowId}`);
+        await audit("comment.auto_reply_failed", { commentId: c.id, mediaId, ruleId: hit.rule.id, error: msg });
+        out.push({ commentId: c.id, failed: msg });
+      }
+    }
+  }
+  return { sent, results: out };
+}
+
 /* --------------------------------- runners --------------------------------- */
 
 async function step<T>(name: string, fn: () => Promise<T>) {
@@ -132,6 +223,7 @@ export async function runPoll() {
   const result = {
     posts: await step("posts", () => publishDuePosts(ctx, settings)),
     messages: await step("messages", () => processMessages(ctx, settings)),
+    commentRules: await step("commentRules", () => processCommentRules(ctx, settings, env().OWNER_IG_USERNAME)),
     comments: await step("comments", async () => {
       const r = await scanComments(ctx, env().OWNER_IG_USERNAME, 8, 7);
       return { newLeads: r.newLeads, unanswered: r.unanswered.length };
