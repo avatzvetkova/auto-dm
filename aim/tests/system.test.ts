@@ -237,6 +237,11 @@ describe("OAuth: only @ava.tzvetkova can connect ChatGPT", () => {
   const challenge = createHash("sha256").update(verifier).digest("base64url");
   let clientId = "";
 
+  it("accepts Claude's connector callback", async () => {
+    const r = await oauth.register(new Request("https://x/oauth/register", { method: "POST", body: JSON.stringify({ redirect_uris: ["https://claude.ai/api/mcp/auth_callback"] }) }));
+    expect(r.status).toBe(201);
+  });
+
   it("refuses redirect URIs outside ChatGPT", async () => {
     const r = await oauth.register(new Request("https://x/oauth/register", { method: "POST", body: JSON.stringify({ redirect_uris: ["https://evil.example/cb"] }) }));
     expect(r.status).toBe(400);

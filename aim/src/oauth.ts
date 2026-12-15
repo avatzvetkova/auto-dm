@@ -16,8 +16,8 @@ import { saveConnectedAccount } from "./instagram";
 
 const ACCESS_TTL_S = 3600;
 const REFRESH_TTL_S = 60 * 86_400;
-/** ChatGPT's OAuth redirect hosts. Anything else is refused at registration. */
-const ALLOWED_REDIRECT_HOSTS = new Set(["chatgpt.com", "chat.openai.com"]);
+/** ChatGPT's and Claude's OAuth redirect hosts. Anything else is refused at registration. */
+const ALLOWED_REDIRECT_HOSTS = new Set(["chatgpt.com", "chat.openai.com", "claude.ai", "claude.com"]);
 
 const json = (body: unknown, status = 200, extra: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store", ...extra } });
