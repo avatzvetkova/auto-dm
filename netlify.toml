@@ -9,6 +9,8 @@
 
 [functions."poll"]
   schedule = "*/15 * * * *"
+[functions."comments"]
+  schedule = "*/5 * * * *"
 [functions."daily"]
   schedule = "17 3 * * *"
 [functions."weekly"]

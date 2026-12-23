@@ -127,12 +127,49 @@ interface IgComment {
 
 /**
  * Applies ACTIVE auto-dm comment rules by polling, so replies go out without Meta webhooks and
- * without a browser. Public replies only (private messages stay off here). Guards, in order:
- * auto-dm master switch on, campaign and rule active, comment younger than 7 days, not our own,
- * test mode sends only to testers, once per comment (aim_outbox dedupe), once per user per rule,
- * at most 3 sends per run. Every outcome, including Meta's exact error, is written to aim_outbox
- * and aim_audit.
+ * without a browser. A rule sends its private message (Meta's Private Reply, one per comment) and
+ * then its public reply, if it has one. The public reply waits for the private message, because it
+ * usually announces it. Guards, in order: auto-dm master switch on, campaign and rule active,
+ * comment younger than 7 days, not our own, test mode sends only to testers, once per user per
+ * rule, once per comment (aim_outbox dedupe), at most MAX_COMMENT_SENDS comments per run. Every
+ * outcome, including Meta's exact error, is written to aim_outbox and aim_audit.
  */
+const MAX_COMMENT_SENDS = 8;
+
+/** Rate-limit answers mean nothing was delivered, so the comment may be tried again next run. */
+function isRateLimit(e: unknown): boolean {
+  const { status, code } = (e ?? {}) as { status?: number; code?: number };
+  return status === 429 || (code !== undefined && [4, 17, 32, 613].includes(code));
+}
+
+/** Sends one outgoing item at most once. Returns "sent", "failed" or "handled" (seen before). */
+async function sendOnce(
+  item: { kind: "comment_dm" | "comment_reply"; key: string; recipient: string; body: string; ruleId: string },
+  send: () => Promise<{ id?: string; message_id?: string }>,
+  detail: Record<string, unknown>,
+): Promise<"sent" | "failed" | "handled"> {
+  const inserted = await q<{ id: string }>(sql`
+    insert into aim_outbox (kind, dedupe_key, recipient, body, rule_id)
+    values (${item.kind}, ${item.key}, ${item.recipient}, ${item.body}, ${item.ruleId})
+    on conflict (dedupe_key) do nothing returning id`);
+  if (!inserted.length) return "handled";
+  const rowId = inserted[0].id;
+  const action = item.kind === "comment_dm" ? "comment.auto_dm" : "comment.auto_reply";
+  let res: { id?: string; message_id?: string };
+  try {
+    res = await send();
+  } catch (e) {
+    const msg = e instanceof Error ? e.message.slice(0, 300) : String(e);
+    if (isRateLimit(e)) await db().execute(sql`delete from aim_outbox where id=${rowId}`);
+    else await db().execute(sql`update aim_outbox set status='failed', error=${msg} where id=${rowId}`);
+    await audit(`${action}_failed`, { ...detail, ruleId: item.ruleId, error: msg });
+    return "failed";
+  }
+  await db().execute(sql`update aim_outbox set status='sent', sent_at=now() where id=${rowId}`);
+  await audit(action, { ...detail, ruleId: item.ruleId, recipient: item.recipient, resultId: res?.message_id ?? res?.id });
+  return "sent";
+}
+
 export async function processCommentRules(ctx: ToolContext, settings: AimSettings, owner: string) {
   if (!(await getAutodmEnabled())) return { skipped: "master switch off" };
   const { campaigns, rules } = autodm;
@@ -151,6 +188,7 @@ export async function processCommentRules(ctx: ToolContext, settings: AimSetting
     for (const m of recent.data ?? []) mediaIds.add(m.id);
   }
   const ownerLc = owner.toLowerCase();
+  const igId = await ctx.getUserId();
   let sent = 0;
   const out: Array<Record<string, unknown>> = [];
   for (const mediaId of [...mediaIds].slice(0, 10)) {
@@ -159,7 +197,7 @@ export async function processCommentRules(ctx: ToolContext, settings: AimSetting
       limit: 50,
     });
     for (const c of page.data ?? []) {
-      if (sent >= 3) break;
+      if (sent >= MAX_COMMENT_SENDS) break;
       const username = (c.from?.username ?? c.username ?? "").toLowerCase();
       if (!username || username === ownerLc) continue;
       if (Date.now() - Date.parse(c.timestamp) > 7 * 86_400_000) continue;
@@ -168,36 +206,33 @@ export async function processCommentRules(ctx: ToolContext, settings: AimSetting
       if (settings.mode !== "live" && !settings.testers.includes(username)) continue;
       if (hit.rule.oncePerUser) {
         const prior = await q<{ id: string }>(sql`
-          select id from aim_outbox where kind = 'comment_reply' and rule_id = ${hit.rule.id}
+          select id from aim_outbox where kind in ('comment_dm', 'comment_reply') and rule_id = ${hit.rule.id}
             and recipient = ${username} and status = 'sent' limit 1`);
         if (prior.length) continue;
       }
-      const text = renderTemplate(pickRandom(hit.rule.publicReplies.filter((r: string) => r.trim())) ?? "", {
-        username,
-        keyword: templateKeyword(hit.keyword),
-      }).trim();
-      const inserted = await q<{ id: string }>(sql`
-        insert into aim_outbox (kind, dedupe_key, recipient, body, rule_id)
-        values ('comment_reply', ${`comment:${c.id}`}, ${username}, ${text || "(празно)"}, ${hit.rule.id})
-        on conflict (dedupe_key) do nothing returning id`);
-      if (!inserted.length) continue; // already handled
-      const rowId = inserted[0].id;
-      if (!text) {
-        await db().execute(sql`update aim_outbox set status='skipped', error='no public reply text' where id=${rowId}`);
-        continue;
+      const vars = { username, keyword: templateKeyword(hit.keyword) };
+      const publicText = renderTemplate(pickRandom(hit.rule.publicReplies.filter((r: string) => r.trim())) ?? "", vars).trim();
+      const dmBody = renderTemplate(hit.rule.dmMessage ?? "", vars).trim();
+      const dmText = [dmBody, hit.rule.dmButtonUrl].filter(Boolean).join("\n");
+      const detail = { commentId: c.id, mediaId };
+      let dm: string | undefined;
+      if (dmText) {
+        dm = await sendOnce(
+          { kind: "comment_dm", key: `comment_dm:${c.id}`, recipient: username, body: dmText, ruleId: hit.rule.id },
+          () => ctx.client.request(`/${igId}/messages`, { method: "POST", body: { recipient: { comment_id: c.id }, message: { text: dmText } } }),
+          detail,
+        );
       }
-      try {
-        const res = await ctx.client.request<{ id: string }>(`/${c.id}/replies`, { method: "POST", body: { message: text } });
-        await db().execute(sql`update aim_outbox set status='sent', sent_at=now() where id=${rowId}`);
-        await audit("comment.auto_reply", { commentId: c.id, mediaId, replyId: res.id, ruleId: hit.rule.id, recipient: username });
-        out.push({ commentId: c.id, replyId: res.id });
-        sent++;
-      } catch (e) {
-        const msg = e instanceof Error ? e.message.slice(0, 300) : String(e);
-        await db().execute(sql`update aim_outbox set status='failed', error=${msg} where id=${rowId}`);
-        await audit("comment.auto_reply_failed", { commentId: c.id, mediaId, ruleId: hit.rule.id, error: msg });
-        out.push({ commentId: c.id, failed: msg });
+      let reply: string | undefined;
+      if (publicText && (dm === undefined || dm === "sent")) {
+        reply = await sendOnce(
+          { kind: "comment_reply", key: `comment:${c.id}`, recipient: username, body: publicText, ruleId: hit.rule.id },
+          () => ctx.client.request(`/${c.id}/replies`, { method: "POST", body: { message: publicText } }),
+          detail,
+        );
       }
+      if (dm === "sent" || reply === "sent") sent++;
+      if ([dm, reply].some((r) => r === "sent" || r === "failed")) out.push({ commentId: c.id, dm, reply });
     }
   }
   return { sent, results: out };
@@ -223,13 +258,31 @@ export async function runPoll() {
   const result = {
     posts: await step("posts", () => publishDuePosts(ctx, settings)),
     messages: await step("messages", () => processMessages(ctx, settings)),
-    commentRules: await step("commentRules", () => processCommentRules(ctx, settings, env().OWNER_IG_USERNAME)),
     comments: await step("comments", async () => {
       const r = await scanComments(ctx, env().OWNER_IG_USERNAME, 8, 7);
       return { newLeads: r.newLeads, unanswered: r.unanswered.length };
     }),
   };
   return result;
+}
+
+/**
+ * Every 5 minutes: comment rules only. Separate from runPoll, whose conversation scan can use up
+ * the function's time limit before the comments are reached.
+ */
+export async function runCommentRules() {
+  await ensureSchema();
+  await countRun("comments");
+  if (!(await getAutodmEnabled())) return { skipped: "master switch off" };
+  const ctx = await instagramContext(true);
+  if (!ctx) return { skipped: "Instagram not connected" };
+  try {
+    return await processCommentRules(ctx, await getAimSettings(), env().OWNER_IG_USERNAME);
+  } catch (e) {
+    const error = e instanceof Error ? e.message.slice(0, 300) : String(e);
+    await audit("comment.rules_failed", { error });
+    return { error };
+  }
 }
 
 /**

@@ -409,4 +409,66 @@ describe("comment rules by polling (no webhooks, no browser)", () => {
     await db().update(schema.rules).set({ isActive: false }).where(sql`id = ${rule.id}`);
     await setAutodmEnabled(false);
   });
+
+  it("sends the private message for a matching comment, once, and the public reply only after it", async () => {
+    const { processCommentRules } = await import("../src/jobs");
+    const { setAutodmEnabled } = await import("../src/settings");
+    const [camp] = await db().insert(schema.campaigns).values({ name: "dm", mediaIds: ["901"], isActive: true }).returning();
+    const [rule] = await db()
+      .insert(schema.rules)
+      .values({ campaignId: camp.id, name: "dm", keywords: ["анализ"], matchMode: "word", publicReplies: [], dmMessage: "Статията: https://example.com/a", isActive: true })
+      .returning();
+    const at = new Date().toISOString();
+    let comments = [
+      { id: "d1", text: "АНАЛИЗ", timestamp: at, from: { id: "u1", username: "friend.one" } },
+      { id: "d2", text: "хубаво", timestamp: at, from: { id: "u2", username: "stranger" } },
+    ];
+    let fail: Error | undefined;
+    const posted: Array<{ path: string; body: unknown }> = [];
+    const ctx = {
+      getUserId: async () => "17840000000000001",
+      client: {
+        get: async (path: string) => ({ data: path === "/901/comments" ? comments : [] }),
+        request: async (path: string, o: { body: unknown }) => {
+          if (fail) throw fail;
+          posted.push({ path, body: o.body });
+          return { message_id: "m1" };
+        },
+      },
+    } as never;
+    const run = async () => processCommentRules(ctx, await getAimSettings(), "ava.tzvetkova");
+    const dm = (id: string) => ({
+      path: "/17840000000000001/messages",
+      body: { recipient: { comment_id: id }, message: { text: "Статията: https://example.com/a" } },
+    });
+    await setAimSetting("mode", "live");
+    await setAutodmEnabled(true);
+    expect(await run()).toMatchObject({ sent: 1 });
+    expect(posted).toEqual([dm("d1")]);
+    await run();
+    comments = [{ id: "d3", text: "анализ", timestamp: at, from: { id: "u1", username: "friend.one" } }];
+    await run();
+    expect(posted.length).toBe(1); // never twice, also for a second comment by the same person
+
+    await db().update(schema.rules).set({ publicReplies: ["Изпратено."] }).where(sql`id = ${rule.id}`);
+    comments = [{ id: "d4", text: "анализ", timestamp: at, from: { id: "u4", username: "other" } }];
+    fail = Object.assign(new Error("limit"), { status: 429 });
+    expect(await run()).toMatchObject({ sent: 0 });
+    expect(posted.length).toBe(1); // no public reply without the private message
+    fail = undefined;
+    await run(); // a rate-limited comment is tried again
+    expect(posted.slice(1)).toEqual([dm("d4"), { path: "/d4/replies", body: { message: "Изпратено." } }]);
+
+    comments = [{ id: "d5", text: "анализ", timestamp: at, from: { id: "u5", username: "third" } }];
+    fail = Object.assign(new Error("not allowed"), { status: 400 });
+    await run();
+    fail = undefined;
+    await run();
+    expect(posted.length).toBe(3); // a refused message is recorded, not repeated
+    expect(await q(sql`select status, error from aim_outbox where dedupe_key = 'comment_dm:d5'`)).toEqual([{ status: "failed", error: "not allowed" }]);
+
+    await db().update(schema.rules).set({ isActive: false }).where(sql`id = ${rule.id}`);
+    await setAutodmEnabled(false);
+    await setAimSetting("mode", "test");
+  });
 });
